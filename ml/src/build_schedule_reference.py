@@ -27,6 +27,9 @@ from common import (
     SCHEDULE_REFERENCE_PATH,
 )
 
+CURRENT_WINDOW_DAYS = 21  # a row must have been seen this recently to count as "current"
+MERGE_WITHIN_MINUTES = 30  # same-flight rows closer than this are one flight
+
 
 def _crs_time_to_minutes(series: pd.Series) -> pd.Series:
     hhmm = series.astype(int).astype(str).str.zfill(4)
@@ -107,10 +110,61 @@ def build_schedule_reference() -> pd.DataFrame:
         }
     )
 
+    before = len(schedule)
+    schedule = consolidate(schedule, data_end=df["FlightDate"].max())
+    print(f"  consolidated {before:,} -> {len(schedule):,} rows")
+
     SCHEDULE_REFERENCE_PATH.parent.mkdir(parents=True, exist_ok=True)
     schedule.to_parquet(SCHEDULE_REFERENCE_PATH, index=False)
     print(f"wrote {SCHEDULE_REFERENCE_PATH} ({len(schedule):,} rows)")
     return schedule
+
+
+def consolidate(schedule: pd.DataFrame, data_end: pd.Timestamp) -> pd.DataFrame:
+    """Reduce the raw (flight, rounded time) rows to the schedule currently in
+    effect, so the app doesn't show the same flight several times.
+
+    A flight number's departure time drifts over a few months (seasonal
+    changes) and jitters day to day, and 15-minute rounding then splits one
+    flight across several rows (measured: ~39% of flights had >1 row). Since
+    a flight number can only depart once per day, extra rows of the same
+    flight at nearby times are the same flight, not different ones.
+
+    1. Drop rows not seen in the last CURRENT_WINDOW_DAYS of data: superseded
+       times, discontinued flights and one-off outliers.
+    2. Merge rows of the same flight whose times are within
+       MERGE_WITHIN_MINUTES (chained), keeping the best-evidenced row's times
+       and OR-ing the weekday masks / summing the counts.
+    """
+    key = ["airline", "flight_number", "origin", "dest"]
+
+    recent = schedule[schedule["last_seen"] >= data_end - pd.Timedelta(days=CURRENT_WINDOW_DAYS)].copy()
+    recent["days_mask"] = recent["days_mask"].astype("int64")  # object dtype after groupby.apply
+    recent = recent.sort_values(key + ["dep_time_minutes"]).reset_index(drop=True)
+
+    gap = recent.groupby(key, observed=True)["dep_time_minutes"].diff()
+    recent["cluster"] = ((gap.isna()) | (gap > MERGE_WITHIN_MINUTES)).cumsum()
+
+    # Representative row per cluster = the one with the most supporting flights.
+    best = recent.sort_values(["cluster", "sample_count"], ascending=[True, False]).drop_duplicates("cluster")
+
+    # OR the weekday masks bit by bit (vectorised; no per-group Python loop).
+    mask = pd.Series(0, index=best["cluster"].to_numpy())
+    masks = recent["days_mask"].to_numpy()  # pandas Series don't support >> / <<; use numpy
+    for bit in range(7):
+        has_bit = pd.Series((masks >> bit) & 1, index=recent["cluster"].to_numpy()).groupby(level=0).max()
+        mask = mask + (has_bit.reindex(mask.index).to_numpy() << bit)
+
+    agg = recent.groupby("cluster").agg(
+        sample_count=("sample_count", "sum"),
+        first_seen=("first_seen", "min"),
+        last_seen=("last_seen", "max"),
+    )
+    out = best.drop(columns=["sample_count", "first_seen", "last_seen", "days_mask"]).merge(
+        agg, left_on="cluster", right_index=True
+    )
+    out["days_mask"] = mask.to_numpy().astype(int)
+    return out.drop(columns=["cluster"]).sort_values(key + ["dep_time_minutes"]).reset_index(drop=True)
 
 
 if __name__ == "__main__":

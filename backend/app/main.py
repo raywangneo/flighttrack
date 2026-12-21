@@ -59,7 +59,7 @@ def schedule_by_flight_number(query: str):
     if result is None:
         raise HTTPException(
             status_code=422,
-            detail="Flight number must look like 'DL1234' (2-letter airline code + 1-4 digit number)",
+            detail="Flight number must look like 'DL1234' or 'B61420' (2-character airline code + 1-4 digit number)",
         )
     airline, number, itineraries = result
     return FlightNumberSearchResponse(airline=airline, flight_number=number, itineraries=itineraries)

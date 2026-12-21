@@ -21,7 +21,10 @@ import pandas as pd
 
 SCHEDULE_REFERENCE_PATH = Path(__file__).resolve().parent / "model" / "schedule_reference.parquet"
 
-FLIGHT_NUMBER_RE = re.compile(r"^([A-Za-z]{2})\s?0*(\d{1,4})$")
+# IATA airline codes are 2 alphanumeric characters, and several real ones
+# contain a digit (B6 JetBlue, F9 Frontier, G4 Allegiant, 9E Endeavor, ...),
+# so a letters-only pattern would make those airlines unsearchable.
+FLIGHT_NUMBER_RE = re.compile(r"^([A-Za-z0-9]{2})\s?0*(\d{1,4})$")
 BAND_WIDTHS_HOURS = [1, 2, 3]
 
 
