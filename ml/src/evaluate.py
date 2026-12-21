@@ -26,7 +26,7 @@ from train import BUCKET_LABELS, CATEGORICAL_COLS, TARGET_COL, apply_calibration
 
 def load_model_and_metadata():
     booster = xgb.Booster()
-    booster.load_model(str(MODELS_DIR / "model.json"))
+    booster.load_model(str(MODELS_DIR / "model.ubj"))
     with open(MODELS_DIR / "feature_metadata.json") as f:
         metadata = json.load(f)
     return booster, metadata

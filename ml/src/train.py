@@ -22,7 +22,10 @@ inflating validation metrics relative to how the model is actually used.
 Fits a quick LogisticRegression baseline first as a pipeline sanity check,
 then an XGBoost multi-class classifier (native categorical support, so
 Airline/Origin/Dest don't need one-hot encoding). Serializes:
-  - ml/models/model.json            (XGBoost native format, portable)
+  - ml/models/model.ubj             (XGBoost native binary format, portable —
+                                     UBJSON rather than JSON because the JSON
+                                     loader needs ~4x more peak RAM, which
+                                     matters on the 512 MB serving tier)
   - ml/models/feature_metadata.json (feature order, category maps, calibration)
 """
 
@@ -240,7 +243,7 @@ def main():
     calibration = None
 
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    model.get_booster().save_model(str(MODELS_DIR / "model.json"))
+    model.get_booster().save_model(str(MODELS_DIR / "model.ubj"))
 
     metadata = {
         "feature_order": feature_cols,
@@ -256,7 +259,7 @@ def main():
     with open(MODELS_DIR / "feature_metadata.json", "w") as f:
         json.dump(metadata, f, indent=2)
 
-    print(f"saved model to {MODELS_DIR / 'model.json'}")
+    print(f"saved model to {MODELS_DIR / 'model.ubj'}")
     print(f"saved metadata to {MODELS_DIR / 'feature_metadata.json'}")
 
     # Stash test set split boundaries for evaluate.py

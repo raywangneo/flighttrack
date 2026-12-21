@@ -19,7 +19,7 @@ from common import (
 BACKEND_MODEL_DIR = ML_ROOT.parent / "backend" / "app" / "model"
 
 FILES_TO_COPY = [
-    (MODELS_DIR / "model.json", BACKEND_MODEL_DIR / "model.json"),
+    (MODELS_DIR / "model.ubj", BACKEND_MODEL_DIR / "model.ubj"),
     (MODELS_DIR / "feature_metadata.json", BACKEND_MODEL_DIR / "feature_metadata.json"),
     (AIRPORTS_CSV, BACKEND_MODEL_DIR / "airports.csv"),
     (CLIMATOLOGY_PATH, BACKEND_MODEL_DIR / "weather_climatology.parquet"),

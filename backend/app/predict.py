@@ -19,7 +19,10 @@ MODEL_VERSION = "v2-bucketed"
 @lru_cache
 def _load():
     booster = xgb.Booster()
-    booster.load_model(str(MODEL_DIR / "model.json"))
+    # UBJSON, not JSON: loading the equivalent JSON file spikes to >1.3 GB of
+    # RAM (it parses the whole text into a DOM first), which gets the process
+    # OOM-killed on Render's 512 MB free tier. Same model, ~4x lower peak.
+    booster.load_model(str(MODEL_DIR / "model.ubj"))
     with open(MODEL_DIR / "feature_metadata.json") as f:
         metadata = json.load(f)
     return booster, metadata
