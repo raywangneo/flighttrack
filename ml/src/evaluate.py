@@ -1,9 +1,15 @@
 """Evaluate the trained bucketed delay-severity model on the held-out
-(chronologically final) test months: accuracy, log-loss, per-class
-precision/recall, a confusion matrix, "adjacent-bucket" accuracy (since the
-5 buckets are ordinal — predicting "late" when it was actually "very_late"
-is a much smaller miss than predicting "on_time"), and a per-class
-calibration check.
+(chronologically final) test months.
+
+Probabilities are the prior-corrected ones the app actually serves (see the
+NOTE in train.py). Because ~80% of flights are on time, "on_time" is the single
+most likely bucket for almost every flight, so top-bucket accuracy and a
+confusion matrix say very little. What matters instead:
+
+  * calibration: when the model says "30% chance", does that happen ~30%?
+  * log-loss vs. simply predicting the base rates (does it know anything?)
+  * how well P(15+ min late) = 1 - P(on_time) ranks flights (ROC-AUC), which is
+    directly comparable to the earlier binary model (v1 0.684, v2-clean 0.698)
 """
 
 from __future__ import annotations
@@ -13,15 +19,10 @@ import json
 import numpy as np
 import pandas as pd
 import xgboost as xgb
-from sklearn.metrics import (
-    accuracy_score,
-    classification_report,
-    confusion_matrix,
-    log_loss,
-)
+from sklearn.metrics import log_loss, roc_auc_score
 
 from common import MODELS_DIR
-from train import BUCKET_LABELS, CATEGORICAL_COLS, TARGET_COL, apply_calibration, apply_category_maps
+from train import BUCKET_LABELS, TARGET_COL, apply_category_maps, apply_prior_correction
 
 
 def load_model_and_metadata():
@@ -32,50 +33,52 @@ def load_model_and_metadata():
     return booster, metadata
 
 
+def worst_bin_gap(p: np.ndarray, hit: np.ndarray, bins: int = 10) -> float:
+    """Largest |mean predicted - actual rate| across quantile bins of p."""
+    grouped = pd.DataFrame({"p": p, "y": hit, "bin": pd.qcut(p, bins, duplicates="drop")}).groupby(
+        "bin", observed=True
+    )
+    return float((grouped["p"].mean() - grouped["y"].mean()).abs().max())
+
+
 def main():
     test = pd.read_parquet(MODELS_DIR / "_test_split.parquet")
     booster, metadata = load_model_and_metadata()
 
     test = apply_category_maps(test, metadata["category_maps"])
-    feature_cols = metadata["feature_order"]
-    X_test = test[feature_cols]
-    y_test = test[TARGET_COL].astype(int).to_numpy()
+    X_test = test[metadata["feature_order"]]
+    y = test[TARGET_COL].astype(int).to_numpy()
+    k = len(BUCKET_LABELS)
 
-    dtest = xgb.DMatrix(X_test, enable_categorical=True)
-    raw_probs = booster.predict(dtest)  # (n, 5)
-    probs = apply_calibration(raw_probs, metadata.get("calibration"))
-    preds = probs.argmax(axis=1)
+    raw = booster.predict(xgb.DMatrix(X_test, enable_categorical=True))  # (n, 5)
+    priors = metadata["class_priors"]
+    probs = apply_prior_correction(raw, priors)
 
-    acc = accuracy_score(y_test, preds)
-    ll = log_loss(y_test, probs, labels=list(range(len(BUCKET_LABELS))))
-    print(f"Accuracy: {acc:.4f}  Log-loss: {ll:.4f}")
+    base_rates = np.bincount(y, minlength=k) / len(y)
+    ll = log_loss(y, probs, labels=list(range(k)))
+    ll_base = log_loss(y, np.tile(np.asarray(priors), (len(y), 1)), labels=list(range(k)))
+    ll_raw = log_loss(y, raw, labels=list(range(k)))
+    print(f"Log-loss: {ll:.4f}   (always predict the base rates: {ll_base:.4f};  uncorrected model: {ll_raw:.4f})")
+    print("  lower is better; beating the base-rate figure means the model knows something real\n")
 
-    adjacent_ok = (np.abs(preds - y_test) <= 1).mean()
-    print(f"Adjacent-bucket accuracy (predicted within 1 bucket of actual): {adjacent_ok:.4f}")
+    late_actual = (y > 0).astype(int)
+    p_late = 1 - probs[:, 0]
+    print(f"P(15+ min late): actual rate {late_actual.mean():.3f}, mean predicted {p_late.mean():.3f}")
+    print(f"ROC-AUC for late-vs-on-time: {roc_auc_score(late_actual, p_late):.4f}")
+    print("  (earlier binary models: v1 0.684, v2-clean 0.698)\n")
 
-    print("\nPer-class report:")
-    print(classification_report(y_test, preds, target_names=BUCKET_LABELS, zero_division=0))
+    print("Calibration of P(15+ min late), by decile of predicted risk:")
+    deciles = pd.qcut(p_late, 10, duplicates="drop")
+    table = pd.DataFrame({"pred": p_late, "actual": late_actual, "bin": deciles}).groupby("bin", observed=True).mean()
+    for _, row in table.iterrows():
+        print(f"  predicted {row['pred']:.3f}   actual {row['actual']:.3f}")
 
-    print("Confusion matrix (rows=actual, cols=predicted):")
-    cm = confusion_matrix(y_test, preds, labels=list(range(len(BUCKET_LABELS))))
-    header = "        " + "".join(f"{label[:8]:>10}" for label in BUCKET_LABELS)
-    print(header)
-    for i, label in enumerate(BUCKET_LABELS):
-        row = "".join(f"{cm[i, j]:>10,}" for j in range(len(BUCKET_LABELS)))
-        print(f"{label[:8]:>8}{row}")
-
-    print("\nPer-class calibration (predicted vs actual rate, by decile of that class's probability):")
-    for k, label in enumerate(BUCKET_LABELS):
-        y_binary = (y_test == k).astype(int)
-        p_k = probs[:, k]
-        try:
-            deciles = pd.qcut(p_k, 10, duplicates="drop")
-        except ValueError:
-            print(f"  {label}: not enough distinct probability values to bin")
-            continue
-        grouped = pd.DataFrame({"p": p_k, "y": y_binary, "bin": deciles}).groupby("bin", observed=True)
-        gap = float((grouped["p"].mean() - grouped["y"].mean()).abs().max())
-        print(f"  {label}: max calibration gap = {gap:.3f}")
+    print("\nPer-bucket calibration (worst quantile-bin gap; lower is better):")
+    for i, name in enumerate(BUCKET_LABELS):
+        print(
+            f"  {name:<12} base rate {base_rates[i]:.3f}   mean predicted {probs[:, i].mean():.3f}   "
+            f"worst gap {worst_bin_gap(probs[:, i], (y == i).astype(int)):.3f}"
+        )
 
 
 if __name__ == "__main__":

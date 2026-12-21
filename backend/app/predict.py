@@ -13,7 +13,7 @@ from .schemas import BucketProbabilities, PredictRequest, PredictResponse
 from .weather import get_weather
 
 MODEL_DIR = Path(__file__).resolve().parent / "model"
-MODEL_VERSION = "v2-bucketed"
+MODEL_VERSION = "v2-bucketed-prior-corrected"
 
 
 @lru_cache
@@ -63,17 +63,18 @@ def _lookup_ontime_rate(airline: str, origin: str) -> float | None:
     return float(row.iloc[0]["ontime_rate"]) if not row.empty else None
 
 
-def _apply_calibration(raw_probs: np.ndarray, calibration: dict | None) -> np.ndarray:
-    """Mirrors ml/src/train.py's apply_calibration for the multi-class
-    one-vs-rest isotonic calibration — reimplemented here (rather than
-    imported) since the backend ships independently of the ml/ package."""
-    if not calibration:
-        return raw_probs
-    calibrated = np.zeros_like(raw_probs, dtype=float)
-    for k, cal in enumerate(calibration["per_class"]):
-        calibrated[k] = np.interp(raw_probs[k], cal["x_thresholds"], cal["y_thresholds"])
-    total = max(float(calibrated.sum()), 1e-9)
-    return calibrated / total
+def _apply_prior_correction(raw_probs: np.ndarray, class_priors: list[float]) -> np.ndarray:
+    """Mirrors ml/src/train.py's apply_prior_correction (reimplemented rather
+    than imported, since the backend ships independently of ml/).
+
+    The model trains with balanced class weights, so its raw softmax behaves as
+    if every delay bucket were equally common and wildly overstates rare ones
+    (raw outputs implied ~74% chance of 15+ min late for the average flight vs
+    a true ~20%). Scaling by the real-world class frequencies and
+    renormalizing undoes that; see the NOTE in ml/src/train.py for the
+    measurements."""
+    corrected = raw_probs * np.asarray(class_priors, dtype=float)
+    return corrected / corrected.sum()
 
 
 def _build_feature_row(req: PredictRequest, metadata: dict) -> tuple[pd.DataFrame, str]:
@@ -122,7 +123,8 @@ def predict(req: PredictRequest) -> PredictResponse:
 
     dmatrix = xgb.DMatrix(features, enable_categorical=True)
     raw_probs = booster.predict(dmatrix)[0]  # shape (5,) for multi:softprob, single row
-    probs = _apply_calibration(raw_probs, metadata.get("calibration"))
+    class_priors = metadata["class_priors"]
+    probs = _apply_prior_correction(raw_probs, class_priors)
 
     bucket_labels = metadata["bucket_labels"]
     predicted_idx = int(np.argmax(probs))
@@ -146,6 +148,8 @@ def predict(req: PredictRequest) -> PredictResponse:
         predicted_bucket=predicted_bucket,
         bucket_probability=round(bucket_probability, 4),
         bucket_probabilities=bucket_probabilities,
+        late_probability=round(float(1.0 - probs[0]), 4),
+        typical_late_probability=round(float(1.0 - class_priors[0]), 4),
         weather_source=weather_source,
         model_version=MODEL_VERSION,
         caveats=caveats,

@@ -26,7 +26,7 @@ Airline/Origin/Dest don't need one-hot encoding). Serializes:
                                      UBJSON rather than JSON because the JSON
                                      loader needs ~4x more peak RAM, which
                                      matters on the 512 MB serving tier)
-  - ml/models/feature_metadata.json (feature order, category maps, calibration)
+  - ml/models/feature_metadata.json (feature order, category maps, class priors)
 """
 
 from __future__ import annotations
@@ -181,42 +181,37 @@ def fit_xgboost(train: pd.DataFrame, val: pd.DataFrame, category_maps: dict[str,
     return model, feature_cols
 
 
-# NOTE on multi-class calibration: an earlier version of this file fit one
-# isotonic regression per class (one-vs-rest) and renormalized to sum to 1,
-# mirroring the binary model's calibration approach. That produced a badly
-# broken model in practice: with on_time at ~80% base rate, its isotonic
-# curve stays elevated (up to 1.0) across almost the whole raw-score range,
-# while minority classes' curves never exceed ~0.15-0.65 even at their own
-# highest raw scores — so after renormalizing, on_time swamped every
-# prediction regardless of what the raw model actually ranked highest
-# (verified directly: a true mega_late test row with raw probs favoring
-# mega_late [0.25] over on_time [0.07] came out of calibration as 60%
-# on_time). Per-class OvR calibration doesn't account for competing
-# probability mass from other classes, and breaks down badly under class
-# imbalance this severe. Raw softmax probabilities are used directly
-# instead — verified to give meaningfully non-zero precision/recall across
-# all 5 classes, unlike the calibrated version's near-total collapse to
-# on_time. Revisit with proper temperature scaling (a single scalar over
-# the logits, which preserves relative ranking) if better-calibrated
-# absolute probabilities are needed later.
+# NOTE on probabilities. The model trains with "balanced" class weights so it
+# learns to tell the rare, severe buckets apart instead of collapsing to
+# "on time" (~80% of flights). The side effect: its raw softmax outputs behave
+# as if every bucket were equally common, so they hugely overstate rare
+# outcomes (measured on the test months: raw outputs implied a ~74% chance of
+# a 15+ min delay for the average flight, vs a true rate of ~20%).
+#
+# The fix is a prior-shift correction (Elkan 2001): multiply each class's
+# probability by its real-world frequency and renormalize. It undoes exactly
+# the re-weighting we applied, preserves the model's ranking, and needs no
+# retraining. Measured on the held-out test months it took the worst
+# reliability-bin gap from 0.14-0.58 to ~0.01 per class and log-loss from 1.44
+# to 0.72 (vs 0.76 for just predicting the base rates).
+#
+# An earlier attempt used per-class one-vs-rest isotonic calibration. That
+# does NOT work here: each class is calibrated in isolation, so the 80%-class
+# stays inflated while rare classes can never reach high confidence, and after
+# renormalizing "on_time" swamped every prediction regardless of what the
+# model ranked highest.
+#
+# Side effect to be aware of: with honest probabilities "on_time" is the single
+# most likely bucket for nearly every flight (~99.98% of test rows), so the app
+# also surfaces P(15+ min late) = 1 - P(on_time) rather than relying on the
+# top bucket alone.
 
 
-def apply_calibration(raw_probs: np.ndarray, calibration: dict | None) -> np.ndarray:
-    """Currently always a passthrough (calibration is None) — kept as the
-    integration point so predict.py doesn't need to change if a working
-    multi-class calibration method is added later."""
-    if not calibration:
-        return raw_probs
-    single_row = raw_probs.ndim == 1
-    probs = raw_probs.reshape(1, -1) if single_row else raw_probs
-
-    calibrated = np.zeros_like(probs, dtype=float)
-    for k, cal in enumerate(calibration["per_class"]):
-        calibrated[:, k] = np.interp(probs[:, k], cal["x_thresholds"], cal["y_thresholds"])
-
-    row_sums = np.clip(calibrated.sum(axis=1, keepdims=True), 1e-9, None)
-    calibrated = calibrated / row_sums
-    return calibrated[0] if single_row else calibrated
+def apply_prior_correction(raw_probs: np.ndarray, class_priors) -> np.ndarray:
+    """Undo the balanced-class-weight training: scale by real-world class
+    frequencies and renormalize. Works for shape (k,) or (n, k)."""
+    corrected = raw_probs * np.asarray(class_priors, dtype=float)
+    return corrected / corrected.sum(axis=-1, keepdims=True)
 
 
 def main():
@@ -237,10 +232,13 @@ def main():
 
     numeric_medians = {col: float(train[col].median()) for col in NUMERIC_COLS}
 
-    # See the NOTE above apply_calibration() — per-class isotonic calibration
-    # was tried and found to badly break multi-class predictions under this
-    # much class imbalance. Raw softmax probabilities are used directly.
-    calibration = None
+    # Real-world class frequencies, used by apply_prior_correction() (see the
+    # NOTE above it). Must come from the data the model's class weights were
+    # computed on: the training split.
+    class_priors = (
+        train[TARGET_COL].value_counts(normalize=True).reindex(range(len(BUCKET_LABELS))).fillna(0.0).tolist()
+    )
+    print("class priors:", dict(zip(BUCKET_LABELS, np.round(class_priors, 4))))
 
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     model.get_booster().save_model(str(MODELS_DIR / "model.ubj"))
@@ -254,7 +252,7 @@ def main():
         "target_col": TARGET_COL,
         "bucket_labels": BUCKET_LABELS,
         "bucket_edges_minutes": BUCKET_EDGES,
-        "calibration": calibration,
+        "class_priors": class_priors,
     }
     with open(MODELS_DIR / "feature_metadata.json", "w") as f:
         json.dump(metadata, f, indent=2)

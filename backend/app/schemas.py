@@ -30,6 +30,10 @@ class PredictResponse(BaseModel):
     predicted_bucket: BucketName
     bucket_probability: float = Field(..., description="Calibrated probability of the predicted bucket")
     bucket_probabilities: BucketProbabilities
+    late_probability: float = Field(..., description="Chance of arriving 15+ min late (1 - on_time)")
+    typical_late_probability: float = Field(
+        ..., description="Historical share of flights arriving 15+ min late, for context"
+    )
     weather_source: Literal["forecast", "historical_average"]
     model_version: str
     caveats: list[str] = []
