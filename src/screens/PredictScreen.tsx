@@ -1,225 +1,146 @@
-import DateTimePicker from '@react-native-community/datetimepicker';
-import { Picker } from '@react-native-picker/picker';
-import { useEffect, useState } from 'react';
-import {
-  ActivityIndicator,
-  Platform,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TouchableOpacity,
-  View,
-} from 'react-native';
-import { getAirlines, getAirports, predictDelay } from '../api/client';
-import type { PredictResponse } from '../api/types';
+import { useState } from 'react';
+import { ScrollView, StyleSheet, View } from 'react-native';
+import { predictDelay } from '../api/client';
+import type { ItineraryCandidate, PredictResponse } from '../api/types';
+import { friendlyError } from '../components/ui';
+import { toScheduledDeparture } from '../lib/schedule';
+import DateSelectStep from './steps/DateSelectStep';
+import EntryChoiceStep, { type EntryMode } from './steps/EntryChoiceStep';
+import FlightNumberSearchStep from './steps/FlightNumberSearchStep';
+import ItineraryListStep from './steps/ItineraryListStep';
+import ResultStep from './steps/ResultStep';
+import RouteTimeSearchStep from './steps/RouteTimeSearchStep';
 
-const RISK_COLORS: Record<PredictResponse['risk_level'], string> = {
-  low: '#2e7d32',
-  medium: '#f9a825',
-  high: '#c62828',
-};
+type Step = 'entry' | 'flightNumber' | 'route' | 'list' | 'date' | 'result';
 
-function toLocalIso(date: Date): string {
-  // Strip timezone offset — the backend expects local time at the origin
-  // airport with no offset, not the phone's own UTC-adjusted timestamp.
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
-    date.getHours(),
-  )}:${pad(date.getMinutes())}:00`;
-}
-
+/**
+ * Thin step controller for the flow:
+ *   entry -> (flightNumber | route) -> [list] -> date -> result
+ * `list` is skipped when a flight-number search matches exactly one itinerary.
+ * A back-stack (rather than hard-coded "previous" links) keeps Back correct
+ * regardless of which path the user took.
+ */
 export default function PredictScreen() {
-  const [airlines, setAirlines] = useState<string[]>([]);
-  const [airports, setAirports] = useState<string[]>([]);
-  const [loadingOptions, setLoadingOptions] = useState(true);
-  const [optionsError, setOptionsError] = useState<string | null>(null);
+  const [stack, setStack] = useState<Step[]>(['entry']);
+  const step = stack[stack.length - 1];
 
-  const [airline, setAirline] = useState('');
-  const [origin, setOrigin] = useState('');
-  const [dest, setDest] = useState('');
-  const [departure, setDeparture] = useState(new Date());
-  const [showPicker, setShowPicker] = useState(false);
+  const [itineraries, setItineraries] = useState<ItineraryCandidate[]>([]);
+  const [bandHours, setBandHours] = useState<number | undefined>(undefined);
+  const [itinerary, setItinerary] = useState<ItineraryCandidate | null>(null);
+  const [date, setDate] = useState<Date | null>(null);
+  const [result, setResult] = useState<PredictResponse | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
-  const [result, setResult] = useState<PredictResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [predictError, setPredictError] = useState<string | null>(null);
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const [airlineList, airportList] = await Promise.all([getAirlines(), getAirports()]);
-        setAirlines(airlineList);
-        setAirports(airportList);
-        setAirline(airlineList[0] ?? '');
-        setOrigin(airportList[0] ?? '');
-        setDest(airportList[1] ?? airportList[0] ?? '');
-      } catch (e) {
-        setOptionsError(
-          e instanceof Error
-            ? `${e.message} — the backend may be waking up from sleep, try again in a moment.`
-            : 'Failed to load airlines/airports.',
-        );
-      } finally {
-        setLoadingOptions(false);
-      }
-    })();
-  }, []);
-
-  async function handleSubmit() {
-    setSubmitting(true);
-    setError(null);
+  const push = (s: Step) => setStack((st) => [...st, s]);
+  const back = () => setStack((st) => (st.length > 1 ? st.slice(0, -1) : st));
+  const startOver = () => {
+    setStack(['entry']);
+    setItineraries([]);
+    setBandHours(undefined);
+    setItinerary(null);
+    setDate(null);
     setResult(null);
+    setPredictError(null);
+  };
+
+  function chooseItinerary(it: ItineraryCandidate) {
+    setItinerary(it);
+    setPredictError(null);
+    push('date');
+  }
+
+  async function runPrediction(chosenDate: Date) {
+    if (!itinerary) return;
+    setSubmitting(true);
+    setPredictError(null);
     try {
       const res = await predictDelay({
-        airline,
-        origin,
-        dest,
-        scheduled_departure: toLocalIso(departure),
+        airline: itinerary.airline,
+        origin: itinerary.origin,
+        dest: itinerary.dest,
+        scheduled_departure: toScheduledDeparture(chosenDate, itinerary.dep_time_minutes),
       });
+      setDate(chosenDate);
       setResult(res);
+      push('result');
     } catch (e) {
-      setError(
-        e instanceof Error
-          ? `${e.message} — the backend may be waking up from sleep, try again in a moment.`
-          : 'Prediction failed.',
-      );
+      setPredictError(friendlyError(e, 'Prediction failed.'));
     } finally {
       setSubmitting(false);
     }
   }
 
-  if (loadingOptions) {
-    return (
-      <View style={styles.center}>
-        <ActivityIndicator size="large" />
-        <Text style={styles.hint}>Waking up the server…</Text>
-      </View>
-    );
-  }
-
-  if (optionsError) {
-    return (
-      <View style={styles.center}>
-        <Text style={styles.errorText}>{optionsError}</Text>
-      </View>
-    );
-  }
-
   return (
-    <ScrollView contentContainerStyle={styles.container}>
-      <Text style={styles.title}>FlightTrack</Text>
-      <Text style={styles.subtitle}>Check your flight&apos;s delay risk</Text>
+    <ScrollView contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
+      <View style={styles.column}>
+      {step === 'entry' && (
+        <EntryChoiceStep onChoose={(mode: EntryMode) => push(mode)} />
+      )}
 
-      <Text style={styles.label}>Airline</Text>
-      <View style={styles.pickerWrapper}>
-        <Picker selectedValue={airline} onValueChange={setAirline}>
-          {airlines.map((a) => (
-            <Picker.Item key={a} label={a} value={a} />
-          ))}
-        </Picker>
-      </View>
-
-      <Text style={styles.label}>Origin</Text>
-      <View style={styles.pickerWrapper}>
-        <Picker selectedValue={origin} onValueChange={setOrigin}>
-          {airports.map((a) => (
-            <Picker.Item key={a} label={a} value={a} />
-          ))}
-        </Picker>
-      </View>
-
-      <Text style={styles.label}>Destination</Text>
-      <View style={styles.pickerWrapper}>
-        <Picker selectedValue={dest} onValueChange={setDest}>
-          {airports.map((a) => (
-            <Picker.Item key={a} label={a} value={a} />
-          ))}
-        </Picker>
-      </View>
-
-      <Text style={styles.label}>Scheduled departure (local time)</Text>
-      <TouchableOpacity style={styles.dateButton} onPress={() => setShowPicker(true)}>
-        <Text>{departure.toLocaleString()}</Text>
-      </TouchableOpacity>
-      {showPicker && (
-        <DateTimePicker
-          value={departure}
-          mode="datetime"
-          display={Platform.OS === 'ios' ? 'inline' : 'default'}
-          onChange={(_, selected) => {
-            setShowPicker(Platform.OS === 'ios');
-            if (selected) setDeparture(selected);
+      {step === 'flightNumber' && (
+        <FlightNumberSearchStep
+          onBack={back}
+          onFound={(found) => {
+            setItineraries(found);
+            setBandHours(undefined);
+            if (found.length === 1) {
+              chooseItinerary(found[0]);
+            } else {
+              push('list');
+            }
           }}
         />
       )}
 
-      <TouchableOpacity
-        style={[styles.submitButton, submitting && styles.submitButtonDisabled]}
-        onPress={handleSubmit}
-        disabled={submitting}
-      >
-        {submitting ? (
-          <ActivityIndicator color="#fff" />
-        ) : (
-          <Text style={styles.submitButtonText}>Check Delay Risk</Text>
-        )}
-      </TouchableOpacity>
-
-      {error && <Text style={styles.errorText}>{error}</Text>}
-
-      {result && (
-        <View style={styles.resultCard}>
-          <View style={[styles.riskBadge, { backgroundColor: RISK_COLORS[result.risk_level] }]}>
-            <Text style={styles.riskBadgeText}>{result.risk_level.toUpperCase()} RISK</Text>
-          </View>
-          <Text style={styles.probability}>
-            {Math.round(result.delay_probability * 100)}% chance of delay ≥15 min
-          </Text>
-          {result.caveats.map((c) => (
-            <Text key={c} style={styles.caveat}>
-              ⚠ {c}
-            </Text>
-          ))}
-        </View>
+      {step === 'route' && (
+        <RouteTimeSearchStep
+          onBack={back}
+          onFound={(found, band) => {
+            setItineraries(found);
+            setBandHours(band);
+            push('list');
+          }}
+        />
       )}
+
+      {step === 'list' && (
+        <ItineraryListStep
+          itineraries={itineraries}
+          bandHours={bandHours}
+          onBack={back}
+          onSelect={chooseItinerary}
+        />
+      )}
+
+      {step === 'date' && itinerary && (
+        <DateSelectStep
+          itinerary={itinerary}
+          submitting={submitting}
+          error={predictError}
+          onBack={back}
+          onPredict={runPrediction}
+        />
+      )}
+
+      {step === 'result' && itinerary && date && result && (
+        <ResultStep
+          itinerary={itinerary}
+          date={date}
+          result={result}
+          onBack={back}
+          onStartOver={startOver}
+        />
+      )}
+      </View>
     </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { padding: 20, paddingTop: 60, gap: 4 },
-  center: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 20 },
-  title: { fontSize: 28, fontWeight: '700' },
-  subtitle: { fontSize: 15, color: '#666', marginBottom: 16 },
-  label: { fontSize: 13, fontWeight: '600', color: '#444', marginTop: 12 },
-  pickerWrapper: { borderWidth: 1, borderColor: '#ddd', borderRadius: 8, overflow: 'hidden' },
-  dateButton: {
-    borderWidth: 1,
-    borderColor: '#ddd',
-    borderRadius: 8,
-    padding: 12,
-    marginTop: 4,
-  },
-  submitButton: {
-    backgroundColor: '#1565c0',
-    borderRadius: 8,
-    padding: 14,
-    alignItems: 'center',
-    marginTop: 24,
-  },
-  submitButtonDisabled: { opacity: 0.6 },
-  submitButtonText: { color: '#fff', fontWeight: '700', fontSize: 16 },
-  errorText: { color: '#c62828', marginTop: 12 },
-  hint: { color: '#666' },
-  resultCard: {
-    marginTop: 24,
-    padding: 16,
-    borderRadius: 12,
-    backgroundColor: '#f5f5f5',
-    gap: 8,
-  },
-  riskBadge: { alignSelf: 'flex-start', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 6 },
-  riskBadgeText: { color: '#fff', fontWeight: '700', fontSize: 12 },
-  probability: { fontSize: 18, fontWeight: '600' },
-  caveat: { fontSize: 13, color: '#7a5c00' },
+  scrollContent: { padding: 20, paddingTop: 56, paddingBottom: 48 },
+  // Phone-width column: keeps the (square-celled) calendar and list rows a
+  // sensible size on wide screens such as a browser window or an iPad.
+  column: { width: '100%', maxWidth: 480, alignSelf: 'center' },
 });
