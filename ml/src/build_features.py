@@ -32,6 +32,7 @@ from __future__ import annotations
 import pandas as pd
 
 from common import (
+    AIRPORT_CODE_ALIASES,
     CLIMATOLOGY_PATH,
     PERFORMANCE_CLIMATOLOGY_PATH,
     PROCESSED_DIR,
@@ -62,6 +63,10 @@ def load_flights() -> pd.DataFrame:
         raise RuntimeError("No bts_*.parquet files found — run download_bts.py first.")
     frames = [pd.read_parquet(f) for f in files]
     df = pd.concat(frames, ignore_index=True)
+
+    # One physical airport = one code, even if BTS renamed it partway through.
+    df["Origin"] = df["Origin"].replace(AIRPORT_CODE_ALIASES)
+    df["Dest"] = df["Dest"].replace(AIRPORT_CODE_ALIASES)
 
     # Drop cancelled/diverted flights — ArrDel15 is null for these and they're
     # a categorically different outcome from "delayed".

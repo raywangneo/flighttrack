@@ -1,8 +1,17 @@
 """Build ml/data/airports.csv (trimmed OurAirports lookup for IATA codes that
 actually appear in the downloaded BTS months) and fetch historical hourly
 weather for each of those airports from Open-Meteo's free Historical
-Weather API, batching multiple airports per request and caching each
-response so re-runs are idempotent.
+Weather API.
+
+Incremental and resumable: each airport's weather lives in
+ml/data/raw/weather/<IATA>.parquet. For every airport this fetches only the
+dates it's still missing (the whole range for a new airport, just the tail
+for one that already has history), merges them into the existing file, and
+saves immediately. So extending the dataset with new months is cheap, and a
+rate-limit interruption can simply be re-run — finished airports are skipped.
+
+Requests are one airport at a time: large multi-airport, multi-year requests
+to this endpoint triggered persistent 429 rate limiting.
 """
 
 from __future__ import annotations
@@ -15,6 +24,7 @@ import pandas as pd
 import requests
 
 from common import (
+    AIRPORT_CODE_ALIASES,
     AIRPORTS_CSV,
     HTTP_HEADERS,
     PROCESSED_DIR,
@@ -24,9 +34,12 @@ from common import (
 
 OURAIRPORTS_URL = "https://davidmegginson.github.io/ourairports-data/airports.csv"
 ARCHIVE_API = "https://archive-api.open-meteo.com/v1/archive"
-BATCH_SIZE = 1
-BATCH_SLEEP_SECONDS = 3
-MAX_RETRIES = 4
+REQUEST_SLEEP_SECONDS = 3
+# The API has rate-limited us in bursts that took several minutes to clear, so
+# be patient: with the 300s cap this waits up to ~25 minutes before giving up,
+# and a re-run resumes where it stopped.
+MAX_RETRIES = 8
+MAX_BACKOFF_SECONDS = 300
 
 
 def collect_iata_codes() -> list[str]:
@@ -35,6 +48,8 @@ def collect_iata_codes() -> list[str]:
         df = pd.read_parquet(path, columns=["Origin", "Dest"])
         codes.update(df["Origin"].unique())
         codes.update(df["Dest"].unique())
+    # Retired codes (see AIRPORT_CODE_ALIASES) map to their current code.
+    codes = {AIRPORT_CODE_ALIASES.get(c, c) for c in codes}
     if not codes:
         raise RuntimeError(
             "No bts_*.parquet files found in ml/data/processed/ — run download_bts.py first."
@@ -60,6 +75,17 @@ def build_airports_csv(iata_codes: list[str]) -> pd.DataFrame:
     trimmed = trimmed.drop_duplicates(subset="iata")
 
     missing = set(iata_codes) - set(trimmed["iata"])
+    if missing and AIRPORTS_CSV.exists():
+        # The reference dataset occasionally drops or recodes an airport (this
+        # is how PBI vanished). Don't let the app lose an airport it already
+        # knows about: keep its previously-saved row.
+        previous = pd.read_csv(AIRPORTS_CSV)
+        kept = previous[previous["iata"].isin(missing)]
+        if len(kept):
+            print(f"  keeping {len(kept)} airport(s) from the previous airports.csv that OurAirports no longer lists: "
+                  f"{sorted(kept['iata'])}")
+            trimmed = pd.concat([trimmed, kept[trimmed.columns]], ignore_index=True)
+        missing -= set(kept["iata"])
     if missing:
         print(f"  warning: {len(missing)} IATA codes not found in OurAirports: {sorted(missing)}")
 
@@ -69,14 +95,11 @@ def build_airports_csv(iata_codes: list[str]) -> pd.DataFrame:
     return trimmed
 
 
-def fetch_weather_batch(
-    airports_batch: pd.DataFrame, start_date: str, end_date: str
-) -> None:
-    lats = ",".join(str(v) for v in airports_batch["lat"])
-    lons = ",".join(str(v) for v in airports_batch["lon"])
+def fetch_range(lat: float, lon: float, start_date: str, end_date: str) -> pd.DataFrame:
+    """Hourly weather for one location over [start_date, end_date] (airport-local time)."""
     params = {
-        "latitude": lats,
-        "longitude": lons,
+        "latitude": lat,
+        "longitude": lon,
         "start_date": start_date,
         "end_date": end_date,
         "hourly": ",".join(WEATHER_HOURLY_VARS),
@@ -85,51 +108,62 @@ def fetch_weather_batch(
     for attempt in range(MAX_RETRIES):
         resp = requests.get(ARCHIVE_API, params=params, headers=HTTP_HEADERS, timeout=120)
         if resp.status_code == 429:
-            retry_after = float(resp.headers.get("Retry-After", 0)) or min(10 * (2**attempt), 300)
-            print(f"  429 rate-limited, backing off {retry_after:.0f}s (attempt {attempt + 1}/{MAX_RETRIES})...")
-            time.sleep(retry_after)
+            wait = float(resp.headers.get("Retry-After", 0)) or min(10 * (2**attempt), MAX_BACKOFF_SECONDS)
+            print(f"  429 rate-limited, backing off {wait:.0f}s (attempt {attempt + 1}/{MAX_RETRIES})...", flush=True)
+            time.sleep(wait)
             continue
         resp.raise_for_status()
         break
     else:
         raise RuntimeError(f"Gave up after {MAX_RETRIES} retries on 429 rate limiting")
 
-    payload = resp.json()
-
-    # Single-location requests return one object; multi-location return a list.
-    results = payload if isinstance(payload, list) else [payload]
-
-    for iata, result in zip(airports_batch["iata"], results):
-        out_path = WEATHER_RAW_DIR / f"{iata}.parquet"
-        hourly = result["hourly"]
-        df = pd.DataFrame(hourly)
-        df["time"] = pd.to_datetime(df["time"])
-        WEATHER_RAW_DIR.mkdir(parents=True, exist_ok=True)
-        df.to_parquet(out_path, index=False)
-        print(f"  wrote {out_path} ({len(df)} hourly rows)")
+    df = pd.DataFrame(resp.json()["hourly"])
+    df["time"] = pd.to_datetime(df["time"])
+    return df
 
 
-def download_weather(start_date: str, end_date: str, force: bool = False) -> None:
+def update_airport(iata: str, lat: float, lon: float, start_date: str, end_date: str) -> str:
+    """Bring one airport's weather file up to end_date. Returns a status string."""
+    path = WEATHER_RAW_DIR / f"{iata}.parquet"
+    end_ts = pd.Timestamp(end_date)
+
+    existing = pd.read_parquet(path) if path.exists() else None
+    fetch_from = start_date
+    if existing is not None and len(existing):
+        last_have = existing["time"].max()
+        if last_have.normalize() >= end_ts:
+            return "up to date"
+        fetch_from = (last_have.normalize() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+
+    new = fetch_range(lat, lon, fetch_from, end_date)
+    merged = new if existing is None else pd.concat([existing, new], ignore_index=True)
+    merged = merged.drop_duplicates(subset="time").sort_values("time").reset_index(drop=True)
+
+    WEATHER_RAW_DIR.mkdir(parents=True, exist_ok=True)
+    merged.to_parquet(path, index=False)
+    return f"+{len(new)} rows from {fetch_from} (now {len(merged)})"
+
+
+def download_weather(start_date: str, end_date: str) -> None:
     iata_codes = collect_iata_codes()
     airports = build_airports_csv(iata_codes)
 
-    todo = airports if force else airports[
-        ~airports["iata"].apply(lambda c: (WEATHER_RAW_DIR / f"{c}.parquet").exists())
-    ]
-    print(f"fetching weather for {len(todo)} airports ({len(airports) - len(todo)} cached)...")
-
-    for i in range(0, len(todo), BATCH_SIZE):
-        batch = todo.iloc[i : i + BATCH_SIZE]
-        print(f"batch {i // BATCH_SIZE + 1}: {list(batch['iata'])}")
-        fetch_weather_batch(batch, start_date, end_date)
-        time.sleep(BATCH_SLEEP_SECONDS)  # be polite to the free API
+    total = len(airports)
+    print(f"updating weather for {total} airports through {end_date}...", flush=True)
+    for n, row in enumerate(airports.itertuples(index=False), start=1):
+        status = update_airport(row.iata, row.lat, row.lon, start_date, end_date)
+        print(f"[{n}/{total}] {row.iata}: {status}", flush=True)
+        if status != "up to date":
+            time.sleep(REQUEST_SLEEP_SECONDS)  # be polite to the free API
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--start-date", required=True, help="YYYY-MM-DD")
-    parser.add_argument("--end-date", required=True, help="YYYY-MM-DD")
-    parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--start-date", required=True,
+        help="YYYY-MM-DD; used only for airports with no weather file yet",
+    )
+    parser.add_argument("--end-date", required=True, help="YYYY-MM-DD; archive data lags ~5 days behind today")
     args = parser.parse_args()
 
-    download_weather(args.start_date, args.end_date, force=args.force)
+    download_weather(args.start_date, args.end_date)

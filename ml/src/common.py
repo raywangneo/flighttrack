@@ -48,6 +48,17 @@ BTS_COLUMNS = [
     FLIGHT_NUMBER_COL,
 ]
 
+# When an airport's IATA code changes, BTS simply switches to the new code from
+# some month onward, which would split one physical airport into two in the
+# model (old code: long history that stops; new code: a short history). Map old
+# codes to the CURRENT code wherever flights are loaded so the airport keeps its
+# full history. Add an entry whenever a code change shows up in new data
+# (symptom: a busy airport's departures drop to 0 in one month while a
+# never-before-seen code appears with similar volume).
+AIRPORT_CODE_ALIASES = {
+    "PBI": "DJT",  # Palm Beach Intl: BTS reports PBI through Jul 2026, DJT from Aug 2026
+}
+
 # Hourly variables confirmed available from Open-Meteo's historical archive API.
 # No visibility field exists in this API; cloud_cover_low + precipitation/snowfall
 # are used as a proxy instead.

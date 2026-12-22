@@ -20,6 +20,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from common import (
+    AIRPORT_CODE_ALIASES,
     DEP_TIME_ROUNDING_MINUTES,
     FLIGHT_NUMBER_COL,
     PROCESSED_DIR,
@@ -65,6 +66,8 @@ def load_recent_flights() -> pd.DataFrame:
     df = pd.concat(frames, ignore_index=True)
     df = df.dropna(subset=[FLIGHT_NUMBER_COL, "CRSDepTime", "CRSArrTime"])
     df["FlightDate"] = pd.to_datetime(df["FlightDate"])
+    df["Origin"] = df["Origin"].replace(AIRPORT_CODE_ALIASES)
+    df["Dest"] = df["Dest"].replace(AIRPORT_CODE_ALIASES)
     return df
 
 
