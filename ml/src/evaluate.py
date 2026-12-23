@@ -41,9 +41,32 @@ def worst_bin_gap(p: np.ndarray, hit: np.ndarray, bins: int = 10) -> float:
     return float((grouped["p"].mean() - grouped["y"].mean()).abs().max())
 
 
+def summarize(label: str, booster, metadata, frame: pd.DataFrame, priors, y: np.ndarray) -> None:
+    k = len(BUCKET_LABELS)
+    X = apply_category_maps(frame, metadata["category_maps"])[metadata["feature_order"]]
+    probs = apply_prior_correction(booster.predict(xgb.DMatrix(X, enable_categorical=True)), priors)
+    ll = log_loss(y, probs, labels=list(range(k)))
+    ll_base = log_loss(y, np.tile(np.asarray(priors), (len(y), 1)), labels=list(range(k)))
+    auc = roc_auc_score((y > 0).astype(int), 1 - probs[:, 0])
+    print(f"{label}: log-loss {ll:.4f} (base-rate {ll_base:.4f}, {100 * (1 - ll / ll_base):.1f}% better), ROC-AUC {auc:.4f}")
+
+
 def main():
     test = pd.read_parquet(MODELS_DIR / "_test_split.parquet")
     booster, metadata = load_model_and_metadata()
+
+    # Flights more than ~16 days out have no forecast: the app feeds the model
+    # the airport's seasonal-average weather instead. Score that too, so the
+    # headline numbers (which use the real weather) aren't mistaken for what a
+    # far-out booking gets.
+    from ablate_features import climatology_weather  # local import: pulls in train/sklearn only when needed
+
+    test_clim = climatology_weather(test)
+    y_all = test[TARGET_COL].astype(int).to_numpy()
+    print("Weather realism check (same flights, same model):")
+    summarize("  with the real weather (forecast <=16 days out)", booster, metadata, test, metadata["class_priors"], y_all)
+    summarize("  with seasonal-average weather (further out)   ", booster, metadata, test_clim, metadata["class_priors"], y_all)
+    print()
 
     test = apply_category_maps(test, metadata["category_maps"])
     X_test = test[metadata["feature_order"]]

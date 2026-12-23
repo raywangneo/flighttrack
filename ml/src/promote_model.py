@@ -8,10 +8,12 @@ import shutil
 
 from common import (
     AIRPORTS_CSV,
+    CALENDAR_PATH,
     CLIMATOLOGY_PATH,
     ML_ROOT,
     MODELS_DIR,
     PERFORMANCE_CLIMATOLOGY_PATH,
+    ROUTE_REFERENCE_PATH,
     SCHEDULE_REFERENCE_PATH,
     TRAFFIC_CLIMATOLOGY_PATH,
 )
@@ -26,6 +28,8 @@ FILES_TO_COPY = [
     (TRAFFIC_CLIMATOLOGY_PATH, BACKEND_MODEL_DIR / "traffic_climatology.parquet"),
     (PERFORMANCE_CLIMATOLOGY_PATH, BACKEND_MODEL_DIR / "performance_climatology.parquet"),
     (SCHEDULE_REFERENCE_PATH, BACKEND_MODEL_DIR / "schedule_reference.parquet"),
+    (CALENDAR_PATH, BACKEND_MODEL_DIR / "calendar_features.csv"),
+    (ROUTE_REFERENCE_PATH, BACKEND_MODEL_DIR / "route_reference.parquet"),
 ]
 
 if __name__ == "__main__":

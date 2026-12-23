@@ -42,12 +42,14 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.utils.class_weight import compute_sample_weight
 
-from common import MODELS_DIR, PROCESSED_DIR
+from common import CONGESTION_FEATURES, MODELS_DIR, PROCESSED_DIR, WEATHER_FEATURES
 
 FEATURES_PATH = PROCESSED_DIR / "features.parquet"
 
-CATEGORICAL_COLS = ["Reporting_Airline", "Origin", "Dest"]
-NUMERIC_COLS = [
+# Feature groups. Kept separate so ablate_features.py can measure what each
+# group adds, and so the deployed model's feature list is explicit.
+BASE_CATEGORICAL = ["Reporting_Airline", "Origin", "Dest"]
+BASE_NUMERIC = [
     "sched_dep_hour",
     "sched_arr_hour",
     "DayOfWeek",
@@ -57,21 +59,43 @@ NUMERIC_COLS = [
     "origin_hourly_traffic",
     "dest_hourly_traffic",
     "rolling_ontime_rate",
-    "origin_precipitation",
-    "origin_rain",
-    "origin_snowfall",
-    "origin_wind_speed_10m",
-    "origin_wind_gusts_10m",
-    "origin_cloud_cover",
-    "origin_cloud_cover_low",
-    "dest_precipitation",
-    "dest_rain",
-    "dest_snowfall",
-    "dest_wind_speed_10m",
-    "dest_wind_gusts_10m",
-    "dest_cloud_cover",
-    "dest_cloud_cover_low",
 ]
+_ORIGINAL_WEATHER = [
+    "precipitation", "rain", "snowfall", "wind_speed_10m", "wind_gusts_10m", "cloud_cover", "cloud_cover_low",
+]
+_EXTRA_WEATHER = [v for v in WEATHER_FEATURES if v not in _ORIGINAL_WEATHER]
+
+
+def _both_ends(names):
+    return [f"{side}_{n}" for side in ("origin", "dest") for n in names]
+
+
+GROUPS = {
+    "weather_basic": {"categorical": [], "numeric": _both_ends(_ORIGINAL_WEATHER)},
+    # temperature, dew-point spread, pressure, snow depth, wind direction,
+    # thunderstorm / fog / freezing-precipitation flags
+    "weather_extra": {"categorical": [], "numeric": _both_ends(_EXTRA_WEATHER)},
+    "calendar": {"categorical": ["holiday_name"], "numeric": ["holiday_offset", "long_weekend"]},
+    # total operations, 3-hour window and utilization at both airports
+    # (origin/dest_hourly_traffic are in the base set)
+    "congestion": {
+        "categorical": [],
+        "numeric": [c for c in CONGESTION_FEATURES if c not in ("origin_hourly_traffic", "dest_hourly_traffic")],
+    },
+}
+
+
+def feature_lists(groups):
+    """Column lists for BASE + the named groups, in a stable order."""
+    cat, num = list(BASE_CATEGORICAL), list(BASE_NUMERIC)
+    for g in groups:
+        cat += GROUPS[g]["categorical"]
+        num += GROUPS[g]["numeric"]
+    return cat, num
+
+
+DEPLOYED_GROUPS = ["weather_basic", "weather_extra", "calendar", "congestion"]
+CATEGORICAL_COLS, NUMERIC_COLS = feature_lists(DEPLOYED_GROUPS)
 TARGET_COL = "delay_bucket"
 
 BUCKET_EDGES = [15, 30, 60, 120]  # minutes
@@ -133,8 +157,8 @@ def fit_baseline(train: pd.DataFrame, val: pd.DataFrame) -> float:
     return acc
 
 
-def build_category_maps(df: pd.DataFrame) -> dict[str, list[str]]:
-    return {col: sorted(df[col].dropna().astype(str).unique().tolist()) for col in CATEGORICAL_COLS}
+def build_category_maps(df: pd.DataFrame, categorical_cols=None) -> dict[str, list[str]]:
+    return {col: sorted(df[col].dropna().astype(str).unique().tolist()) for col in (categorical_cols or CATEGORICAL_COLS)}
 
 
 def apply_category_maps(df: pd.DataFrame, category_maps: dict[str, list[str]]) -> pd.DataFrame:
@@ -144,11 +168,27 @@ def apply_category_maps(df: pd.DataFrame, category_maps: dict[str, list[str]]) -
     return df
 
 
-def fit_xgboost(train: pd.DataFrame, val: pd.DataFrame, category_maps: dict[str, list[str]]):
+# 500 trees x 5 classes is about as large a model as the 512 MB serving tier
+# can load (see the UBJSON note above), and the previous run hit that cap
+# without early-stopping (best iteration 499 of 500 at learning rate 0.05).
+# A somewhat larger step lets the same-size model converge inside the cap.
+LEARNING_RATE = 0.07
+N_ESTIMATORS = 500
+
+
+def fit_xgboost(
+    train: pd.DataFrame,
+    val: pd.DataFrame,
+    category_maps: dict[str, list[str]],
+    categorical_cols=None,
+    numeric_cols=None,
+    n_estimators: int = N_ESTIMATORS,
+    learning_rate: float = LEARNING_RATE,
+):
     train = apply_category_maps(train, category_maps)
     val = apply_category_maps(val, category_maps)
 
-    feature_cols = CATEGORICAL_COLS + NUMERIC_COLS
+    feature_cols = list(categorical_cols or CATEGORICAL_COLS) + list(numeric_cols or NUMERIC_COLS)
     X_train, y_train = train[feature_cols], train[TARGET_COL]
     X_val, y_val = val[feature_cols], val[TARGET_COL]
 
@@ -166,8 +206,8 @@ def fit_xgboost(train: pd.DataFrame, val: pd.DataFrame, category_maps: dict[str,
         objective="multi:softprob",
         num_class=len(BUCKET_LABELS),
         max_depth=6,
-        n_estimators=500,
-        learning_rate=0.05,
+        n_estimators=n_estimators,
+        learning_rate=learning_rate,
         enable_categorical=True,
         eval_metric="mlogloss",
         early_stopping_rounds=20,

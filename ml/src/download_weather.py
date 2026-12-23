@@ -95,18 +95,24 @@ def build_airports_csv(iata_codes: list[str]) -> pd.DataFrame:
     return trimmed
 
 
-def fetch_range(lat: float, lon: float, start_date: str, end_date: str) -> pd.DataFrame:
+def fetch_range(lat: float, lon: float, start_date: str, end_date: str, variables: list[str] | None = None) -> pd.DataFrame:
     """Hourly weather for one location over [start_date, end_date] (airport-local time)."""
     params = {
         "latitude": lat,
         "longitude": lon,
         "start_date": start_date,
         "end_date": end_date,
-        "hourly": ",".join(WEATHER_HOURLY_VARS),
+        "hourly": ",".join(variables or WEATHER_HOURLY_VARS),
         "timezone": "auto",
     }
     for attempt in range(MAX_RETRIES):
-        resp = requests.get(ARCHIVE_API, params=params, headers=HTTP_HEADERS, timeout=120)
+        try:
+            resp = requests.get(ARCHIVE_API, params=params, headers=HTTP_HEADERS, timeout=120)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            wait = min(10 * (2**attempt), MAX_BACKOFF_SECONDS)
+            print(f"  {type(exc).__name__}, retrying in {wait}s (attempt {attempt + 1}/{MAX_RETRIES})...", flush=True)
+            time.sleep(wait)
+            continue
         if resp.status_code == 429:
             wait = float(resp.headers.get("Retry-After", 0)) or min(10 * (2**attempt), MAX_BACKOFF_SECONDS)
             print(f"  429 rate-limited, backing off {wait:.0f}s (attempt {attempt + 1}/{MAX_RETRIES})...", flush=True)
@@ -115,7 +121,7 @@ def fetch_range(lat: float, lon: float, start_date: str, end_date: str) -> pd.Da
         resp.raise_for_status()
         break
     else:
-        raise RuntimeError(f"Gave up after {MAX_RETRIES} retries on 429 rate limiting")
+        raise RuntimeError(f"Gave up after {MAX_RETRIES} retries (rate limiting or network errors)")
 
     df = pd.DataFrame(resp.json()["hourly"])
     df["time"] = pd.to_datetime(df["time"])
@@ -128,11 +134,31 @@ def update_airport(iata: str, lat: float, lon: float, start_date: str, end_date:
     end_ts = pd.Timestamp(end_date)
 
     existing = pd.read_parquet(path) if path.exists() else None
+
+    # New variables were added to WEATHER_HOURLY_VARS after this file was saved:
+    # fetch just those columns over the file's whole existing range and join them
+    # on, so old data isn't re-downloaded for variables we already have.
+    backfilled = ""
+    if existing is not None and len(existing):
+        missing_vars = [v for v in WEATHER_HOURLY_VARS if v not in existing.columns]
+        if missing_vars:
+            extra = fetch_range(
+                lat, lon,
+                existing["time"].min().strftime("%Y-%m-%d"),
+                existing["time"].max().strftime("%Y-%m-%d"),
+                variables=missing_vars,
+            )
+            existing = existing.merge(extra, on="time", how="left")
+            existing = existing[["time"] + WEATHER_HOURLY_VARS]
+            existing.to_parquet(path, index=False)
+            backfilled = f"backfilled {len(missing_vars)} new variables; "
+            time.sleep(REQUEST_SLEEP_SECONDS)
+
     fetch_from = start_date
     if existing is not None and len(existing):
         last_have = existing["time"].max()
         if last_have.normalize() >= end_ts:
-            return "up to date"
+            return f"{backfilled}up to date" if backfilled else "up to date"
         fetch_from = (last_have.normalize() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
 
     new = fetch_range(lat, lon, fetch_from, end_date)
@@ -141,7 +167,7 @@ def update_airport(iata: str, lat: float, lon: float, start_date: str, end_date:
 
     WEATHER_RAW_DIR.mkdir(parents=True, exist_ok=True)
     merged.to_parquet(path, index=False)
-    return f"+{len(new)} rows from {fetch_from} (now {len(merged)})"
+    return f"{backfilled}+{len(new)} rows from {fetch_from} (now {len(merged)})"
 
 
 def download_weather(start_date: str, end_date: str) -> None:
@@ -153,7 +179,7 @@ def download_weather(start_date: str, end_date: str) -> None:
     for n, row in enumerate(airports.itertuples(index=False), start=1):
         status = update_airport(row.iata, row.lat, row.lon, start_date, end_date)
         print(f"[{n}/{total}] {row.iata}: {status}", flush=True)
-        if status != "up to date":
+        if not status.endswith("up to date"):
             time.sleep(REQUEST_SLEEP_SECONDS)  # be polite to the free API
 
 
