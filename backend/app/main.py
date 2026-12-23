@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from datetime import datetime
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -50,6 +51,10 @@ def airlines():
 def predict(req: PredictRequest):
     if not is_valid_iata(req.origin) or not is_valid_iata(req.dest):
         raise HTTPException(status_code=422, detail="Unknown origin or destination airport code")
+    try:
+        datetime.fromisoformat(req.scheduled_departure)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="scheduled_departure must be ISO8601, e.g. 2026-08-15T14:30:00")
     return run_predict(req)
 
 
