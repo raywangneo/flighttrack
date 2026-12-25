@@ -16,6 +16,7 @@ the two agree. Change both together.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from datetime import datetime
@@ -75,12 +76,7 @@ _PASSTHROUGH = [
 
 _forecast_cache: dict[tuple[str, str, int], tuple[float, dict]] = {}
 _CACHE_TTL_SECONDS = 3600
-_timezones: dict[str, str] = {}
-
-
-def known_timezone(iata: str) -> str | None:
-    """IANA time zone of an airport, as reported by any forecast fetched for it."""
-    return _timezones.get(iata)
+log = logging.getLogger("uvicorn.error")
 
 
 def derive_features(raw: dict) -> dict:
@@ -130,10 +126,7 @@ def _fetch_forecast(iata: str, target_dt: datetime) -> dict:
     }
     resp = requests.get(FORECAST_API, params=params, timeout=15)
     resp.raise_for_status()
-    payload = resp.json()
-    if payload.get("timezone"):
-        _timezones[iata] = payload["timezone"]
-    hourly = payload["hourly"]
+    hourly = resp.json()["hourly"]
 
     times = hourly["time"]
     target_iso_hour = target_dt.strftime("%Y-%m-%dT%H:00")
@@ -166,6 +159,8 @@ def get_weather(iata: str, target_dt: datetime) -> tuple[dict, Literal["forecast
     if -1 <= days_out <= FORECAST_HORIZON_DAYS:
         try:
             return _fetch_forecast(iata, target_dt), "forecast"
-        except requests.RequestException:
-            pass  # fall through to climatology if the forecast API is unavailable
+        except requests.RequestException as e:
+            # fall through to climatology, but say why in the server log
+            reason = f"{e.response.status_code} {e.response.text[:200]}" if e.response is not None else type(e).__name__
+            log.warning("weather: forecast for %s failed (%s); using seasonal average", iata, reason)
     return _climatology_lookup(iata, target_dt.month), "historical_average"

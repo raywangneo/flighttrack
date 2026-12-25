@@ -14,10 +14,10 @@ import pandas as pd
 import xgboost as xgb
 
 from . import live
-from .airports import get_lat_lon
+from .airports import get_lat_lon, get_timezone
 from .schedule import load_schedule_reference
 from .schemas import BucketProbabilities, LiveInfo, PredictRequest, PredictResponse
-from .weather import WEATHER_FEATURES, get_weather, known_timezone
+from .weather import WEATHER_FEATURES, get_weather
 
 MODEL_DIR = Path(__file__).resolve().parent / "model"
 MODEL_VERSION = "v3-weather-calendar-congestion"
@@ -113,7 +113,7 @@ def _live_data(req: PredictRequest) -> live.LiveResult | None:
     if ref[(ref["airline"] == airline) & (ref["flight_number"] == req.flight_number)
            & (ref["origin"] == origin) & (ref["dest"] == dest)].empty:
         return None
-    timezone = known_timezone(origin)
+    timezone = get_timezone(origin)
     if timezone is None:
         return None
     departure = datetime.fromisoformat(req.scheduled_departure).replace(tzinfo=None)

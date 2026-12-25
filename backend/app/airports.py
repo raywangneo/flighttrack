@@ -4,6 +4,18 @@ from pathlib import Path
 import pandas as pd
 
 AIRPORTS_CSV = Path(__file__).resolve().parent / "model" / "airports.csv"
+TIMEZONES_CSV = Path(__file__).resolve().parent / "model" / "airport_timezones.csv"
+
+
+@lru_cache
+def _load_timezones() -> dict[str, str]:
+    table = pd.read_csv(TIMEZONES_CSV)
+    return dict(zip(table["iata"], table["timezone"]))
+
+
+def get_timezone(iata: str) -> str | None:
+    """IANA time zone (ml/src/build_airport_timezones.py), None if unknown."""
+    return _load_timezones().get(iata.upper())
 
 
 @lru_cache

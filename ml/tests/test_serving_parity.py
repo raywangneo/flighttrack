@@ -205,7 +205,36 @@ check("90 min late at departure reads as late", P._apply_departure_delay(base, 9
 check("small or unknown delays change nothing", not P._apply_departure_delay(base, 5, 120)[1]
       and not P._apply_departure_delay(base, None, 120)[1])
 
+from app import airports as A  # noqa: E402
+
+missing = [c for c in A.load_airports()["iata"] if A.get_timezone(c) is None]
+check("every airport has a time zone", not missing, f"(missing: {missing[:5]})" if missing else "")
+
+# live mode must keep working when the weather forecast service refuses us
+import requests  # noqa: E402
+
+from app import weather as W  # noqa: E402
+from app.schemas import PredictRequest  # noqa: E402
+
+
+def refused(*args, **kwargs):
+    raise requests.ConnectionError()
+
+
+real_get, seen = W.requests.get, []
+W.requests.get = refused
+W._forecast_cache.clear()
 os.environ["FLIGHTAWARE_API_KEY"] = "test-not-a-real-key"
+real_lookup = L.lookup
+L.lookup = lambda *args: seen.append(args[-1]) or None
+flight = P.load_schedule_reference().iloc[0]
+today = datetime.now().strftime("%Y-%m-%d")
+res = P.predict(PredictRequest(airline=flight["airline"], flight_number=flight["flight_number"], origin=flight["origin"],
+                               dest=flight["dest"], scheduled_departure=f"{today}T12:00:00"))
+check("live lookup still runs without a weather forecast",
+      res.weather_source == "historical_average" and seen == [A.get_timezone(flight["origin"])])
+W.requests.get, L.lookup = real_get, real_lookup
+
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
 
 

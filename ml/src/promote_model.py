@@ -36,6 +36,7 @@ FILES_TO_COPY = [
     (MODELS_DIR / "live" / "feature_metadata_live.json", BACKEND_MODEL_DIR / "feature_metadata_live.json"),
     # floor on the risk once a departure delay is posted (build_posted_delay.py)
     (ML_ROOT / "data" / "posted_delay.json", BACKEND_MODEL_DIR / "posted_delay.json"),
+    (ML_ROOT / "data" / "airport_timezones.csv", BACKEND_MODEL_DIR / "airport_timezones.csv"),
 ]
 
 if __name__ == "__main__":
