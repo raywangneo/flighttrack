@@ -16,6 +16,24 @@ class PredictRequest(BaseModel):
             "no UTC offset, e.g. '2026-08-15T14:30:00'."
         ),
     )
+    flight_number: str | None = Field(
+        None, description="Operating flight number without the airline code. Needed for live mode."
+    )
+
+
+class InboundFlight(BaseModel):
+    flight: str | None
+    origin: str
+    status: Literal["landed", "in_air", "not_departed"]
+    delay_minutes: int | None = Field(..., description="Negative = early. None = not known yet")
+
+
+class LiveInfo(BaseModel):
+    inbound: InboundFlight | None = Field(..., description="None when no earlier flight of this airplane is known")
+    inbound_checked: bool = Field(..., description="False when the airplane's earlier flights weren't looked up")
+    departed: bool = Field(..., description="Whether this flight has left the gate")
+    departure_delay_minutes: int | None = Field(..., description="Expected, or actual once departed")
+    late_probability_without_live: float
 
 
 class BucketProbabilities(BaseModel):
@@ -37,6 +55,7 @@ class PredictResponse(BaseModel):
     weather_source: Literal["forecast", "historical_average"]
     model_version: str
     caveats: list[str] = []
+    live: LiveInfo | None = Field(None, description="Present when the inbound airplane was taken into account")
 
 
 class ItineraryCandidate(BaseModel):

@@ -1,0 +1,46 @@
+{
+  "feature_order": [
+    "legs_today",
+    "scheduled_turnaround_minutes",
+    "landed_arr_delay",
+    "landed_minutes_before_dep",
+    "landed_ground_slack",
+    "airborne_dep_delay",
+    "overdue_minutes",
+    "legs_not_landed",
+    "lead_hours"
+  ],
+  "main_model_sha256": "f1270865fc9f59911570ab3243d25ea5aba006c5a91f7bda7d4b8bb5d2ad719d",
+  "max_lead_hours": 6,
+  "min_lead_hours": 0.5,
+  "test_main_only": {
+    "log_loss": 0.7622104995020343,
+    "auc": 0.7320052380970553
+  },
+  "test_by_lead_hours": {
+    "0.5": {
+      "log_loss": 0.6087257628278544,
+      "auc": 0.8435391438391481
+    },
+    "1": {
+      "log_loss": 0.6263863520927172,
+      "auc": 0.8311207356997209
+    },
+    "2": {
+      "log_loss": 0.6480701037358708,
+      "auc": 0.8219434108526168
+    },
+    "3": {
+      "log_loss": 0.6770336523253923,
+      "auc": 0.8036977791049618
+    },
+    "4": {
+      "log_loss": 0.6970171271448327,
+      "auc": 0.7898307053020636
+    },
+    "6": {
+      "log_loss": 0.7186871176637096,
+      "auc": 0.774205648702157
+    }
+  }
+}

@@ -75,6 +75,12 @@ _PASSTHROUGH = [
 
 _forecast_cache: dict[tuple[str, str, int], tuple[float, dict]] = {}
 _CACHE_TTL_SECONDS = 3600
+_timezones: dict[str, str] = {}
+
+
+def known_timezone(iata: str) -> str | None:
+    """IANA time zone of an airport, as reported by any forecast fetched for it."""
+    return _timezones.get(iata)
 
 
 def derive_features(raw: dict) -> dict:
@@ -124,7 +130,10 @@ def _fetch_forecast(iata: str, target_dt: datetime) -> dict:
     }
     resp = requests.get(FORECAST_API, params=params, timeout=15)
     resp.raise_for_status()
-    hourly = resp.json()["hourly"]
+    payload = resp.json()
+    if payload.get("timezone"):
+        _timezones[iata] = payload["timezone"]
+    hourly = payload["hourly"]
 
     times = hourly["time"]
     target_iso_hour = target_dt.strftime("%Y-%m-%dT%H:00")

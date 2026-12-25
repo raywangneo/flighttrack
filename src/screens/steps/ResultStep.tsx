@@ -1,5 +1,5 @@
 import { StyleSheet, Text, View } from 'react-native';
-import type { ItineraryCandidate, PredictResponse } from '../../api/types';
+import type { ItineraryCandidate, LiveInfo, PredictResponse } from '../../api/types';
 import { BackLink, PrimaryButton } from '../../components/ui';
 import { BUCKET_ORDER, BUCKETS } from '../../lib/buckets';
 import { formatDate, formatMinutes } from '../../lib/schedule';
@@ -12,13 +12,28 @@ interface Props {
   onStartOver: () => void;
 }
 
-const pct = (p: number) => `${Math.round(p * 100)}%`;
+// never "100%" or "0%": no forecast is that sure, and a posted time can move
+const pct = (p: number) => (p > 0.99 ? '>99%' : p < 0.01 ? '<1%' : `${Math.round(p * 100)}%`);
 
 // Compare this flight's late-risk with the typical flight so the number has context.
 function riskVsTypical(late: number, typical: number): { text: string; color: string } {
   if (late >= typical * 1.25) return { text: 'Higher than a typical flight', color: '#c62828' };
   if (late <= typical * 0.8) return { text: 'Lower than a typical flight', color: '#2e7d32' };
   return { text: 'About the same as a typical flight', color: '#555' };
+}
+
+function timing(minutes: number): string {
+  if (Math.abs(minutes) < 5) return 'on time';
+  return minutes > 0 ? `${minutes} min late` : `${-minutes} min early`;
+}
+
+function inboundText({ inbound }: LiveInfo): string {
+  if (!inbound) return 'No earlier flight of your plane today is known.';
+  const what = `Your plane${inbound.flight ? ` (${inbound.flight} from ${inbound.origin})` : ` from ${inbound.origin}`}`;
+  const delay = inbound.delay_minutes;
+  if (inbound.status === 'landed') return `${what} has landed${delay === null ? '' : `, ${timing(delay)}`}.`;
+  if (inbound.status === 'in_air') return `${what} is in the air${delay === null ? '' : `, expected ${timing(delay)}`}.`;
+  return `${what} has not left yet${delay === null ? '' : `, expected ${timing(delay)}`}.`;
 }
 
 export default function ResultStep({ itinerary, date, result, onBack, onStartOver }: Props) {
@@ -51,6 +66,23 @@ export default function ResultStep({ itinerary, date, result, onBack, onStartOve
           {risk.text} ({pct(result.typical_late_probability)})
         </Text>
       </View>
+
+      {result.live && (
+        <View style={styles.liveBox}>
+          <Text style={styles.liveTitle}>● Live</Text>
+          {result.live.inbound_checked && <Text style={styles.liveText}>{inboundText(result.live)}</Text>}
+          {(result.live.departure_delay_minutes ?? 0) >= 10 && (
+            <Text style={styles.livePosted}>
+              {result.live.departed ? 'Your flight left the gate' : 'Your departure is currently expected'}{' '}
+              {result.live.departure_delay_minutes} min late. The risk shown takes this into account.
+            </Text>
+          )}
+          <Text style={styles.liveSource}>
+            Without live data the risk would read {pct(result.live.late_probability_without_live)}. Flight status
+            from FlightAware.
+          </Text>
+        </View>
+      )}
 
       <Text style={styles.sectionTitle}>How the risk is spread</Text>
       {BUCKET_ORDER.map((name) => {
@@ -101,6 +133,19 @@ const styles = StyleSheet.create({
     marginBottom: 22,
     backgroundColor: '#fafafa',
   },
+  liveBox: {
+    borderWidth: 1,
+    borderColor: '#b9d3f0',
+    backgroundColor: '#eef5fd',
+    borderRadius: 12,
+    padding: 14,
+    marginTop: -8,
+    marginBottom: 22,
+  },
+  liveTitle: { fontSize: 13, fontWeight: '800', color: '#1565c0' },
+  liveText: { fontSize: 15, color: '#222', marginTop: 4 },
+  livePosted: { fontSize: 15, fontWeight: '700', color: '#c62828', marginTop: 6 },
+  liveSource: { fontSize: 12, color: '#667', marginTop: 8 },
   riskLabel: { fontSize: 13, color: '#666' },
   riskValue: { fontSize: 30, fontWeight: '800', marginTop: 2 },
   riskCompare: { fontSize: 14, fontWeight: '600', marginTop: 2 },

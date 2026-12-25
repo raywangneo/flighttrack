@@ -129,6 +129,111 @@ check("destination congestion features match (<1% slack for hour-boundary overni
 print(f"INFO  arrival hour from the route estimate: exact {arr_agree / len(sample):.1%}, within 1h {arr_within_1h / len(sample):.1%} "
       "(departure minutes unknown in this check, so exact match is a lower bound)")
 
+# 5. live mode: the backend rebuilds the airplane's day from a flight list, the
+# training code from BTS arrays. Feed both the same real history and compare.
+from datetime import datetime, timezone  # noqa: E402
+
+from app import live as L  # noqa: E402
+from lead_time_check import chain_features, prepare_flights  # noqa: E402
+
+flights = prepare_flights()
+rng = np.random.default_rng(3)
+targets = rng.choice(np.flatnonzero(flights["tail"] >= 0), size=2000, replace=False)
+leads = [0.5, 2, 6]
+expected = chain_features(flights, targets, leads)
+# local minus common clock, recovered per row (every US offset is a whole hour)
+offset_hours = ((flights["day"] + 3) * 1440 + flights["dep_min"] - flights["dep"]) // -60
+
+
+def stamp(minutes):
+    return datetime.fromtimestamp(float(minutes) * 60, tz=timezone.utc).isoformat()
+
+
+def as_leg(row):
+    dep, arr = flights["dep"][row], flights["arr"][row]
+    return {
+        "fa_flight_id": str(row),
+        "scheduled_out": stamp(dep),
+        "scheduled_in": stamp(arr),
+        "actual_out": stamp(dep + flights["dep_delay"][row]),
+        "actual_in": stamp(arr + flights["arr_delay"][row]),
+        # Etc/GMT names have the sign reversed: GMT+1 means one hour behind
+        "origin": {"code_iata": "X", "timezone": f"Etc/GMT{int(offset_hours[row]):+d}"},
+    }
+
+
+order = np.argsort(flights["tail"], kind="stable")
+starts = np.searchsorted(flights["tail"][order], flights["tail"][targets], side="left")
+ends = np.searchsorted(flights["tail"][order], flights["tail"][targets], side="right")
+mismatch = {}
+for i, row in enumerate(targets):
+    same_tail = order[starts[i] : ends[i]]
+    near = same_tail[np.abs(flights["dep"][same_tail] - flights["dep"][row]) <= 3 * 1440]
+    legs = [as_leg(r) for r in near]
+    ours = as_leg(row)
+    for lead in leads:
+        now = datetime.fromtimestamp(float(flights["dep"][row] - lead * 60) * 60, tz=timezone.utc)
+        got, _ = L.chain_inputs(ours, legs, now)
+        for col in L.CHAIN_COLS:
+            a, b = got[col], float(expected[lead][col][i])
+            if not ((math.isnan(a) and math.isnan(b)) or abs(a - b) < 1e-3):
+                mismatch[col] = mismatch.get(col, 0) + 1
+total = len(targets) * len(leads)
+worst = max(mismatch.values(), default=0)
+# BTS has a few impossible sequences (two departures at once) that sort either way.
+check("live airplane inputs match training (<0.5% slack)", worst / total < 0.005, f"(mismatches of {total}: {mismatch or 'none'})")
+
+live_meta = ROOT / "backend" / "app" / "model" / "feature_metadata_live.json"
+if live_meta.exists():
+    check("live add-on belongs to the deployed main model", P._load_live() is not None)
+    check("live add-on input order", P._load_live()[1]["feature_order"] == L.CHAIN_COLS + ["lead_hours"])
+
+# 6. posted departure delays, and what live lookup does with our own flight.
+# FlightAware is replaced by canned replies, so nothing is spent.
+import os  # noqa: E402
+from datetime import timedelta  # noqa: E402
+
+base = np.array([0.86, 0.06, 0.04, 0.03, 0.01])
+floor_ok = True
+for delay in (10, 16, 25, 40, 75, 100, 240):
+    for elapsed in (60, 120, 200, 320):
+        out, counted = P._apply_departure_delay(base, delay, elapsed)
+        floor_ok &= counted and abs(out.sum() - 1) < 1e-9 and bool((out >= 0).all())
+        floor_ok &= all(out[t:].sum() >= base[t:].sum() - 1e-9 for t in range(1, 5))
+check("a posted delay never lowers the risk", floor_ok)
+check("90 min late at departure reads as late", P._apply_departure_delay(base, 90, 120)[0][0] < 0.01)
+check("small or unknown delays change nothing", not P._apply_departure_delay(base, 5, 120)[1]
+      and not P._apply_departure_delay(base, None, 120)[1])
+
+os.environ["FLIGHTAWARE_API_KEY"] = "test-not-a-real-key"
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def fake_lookup(scheduled_in_minutes, **ours_fields):
+    scheduled = NOW + timedelta(minutes=scheduled_in_minutes)
+    ours = {
+        "fa_flight_id": "ours", "scheduled_out": scheduled.isoformat(),
+        "scheduled_in": (scheduled + timedelta(hours=2)).isoformat(), "registration": "N1",
+        "origin": {"code_iata": "ATL", "timezone": "UTC"}, "destination": {"code_iata": "JFK"},
+        **{k: (NOW + timedelta(minutes=v)).isoformat() if isinstance(v, int) else v for k, v in ours_fields.items()},
+    }
+    L._request = lambda path, params: {"total_cost": 0.0, "flights": [ours]}
+    L._cache.clear()
+    L._budget = L._Budget()
+    return L.lookup("DL", "1", "ATL", "JFK", scheduled.replace(tzinfo=None), "UTC")
+
+
+r = fake_lookup(60, estimated_out=150)
+check("posted delay is picked up", r.departure_delay == 90 and r.chain is not None and not r.departed, f"({r.departure_delay})")
+r = fake_lookup(60, estimated_out=150, registration=None)
+check("posted delay survives a missing tail number", r.departure_delay == 90 and r.chain is None)
+r = fake_lookup(-300, estimated_out=-300)
+check("overdue flight counts the time already lost", r.departure_delay >= 300, f"({r.departure_delay})")
+r = fake_lookup(-60, actual_out=-15)
+check("departed flight uses its real departure delay", r.departed and r.departure_delay == 45, f"({r.departure_delay})")
+r = fake_lookup(-200, actual_out=-190, actual_in=-20)
+check("landed flight is left alone", r.departure_delay is None and r.chain is None)
+
 if failures:
     print(f"\n{len(failures)} check(s) FAILED: {failures}")
     sys.exit(1)

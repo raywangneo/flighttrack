@@ -30,6 +30,12 @@ FILES_TO_COPY = [
     (SCHEDULE_REFERENCE_PATH, BACKEND_MODEL_DIR / "schedule_reference.parquet"),
     (CALENDAR_PATH, BACKEND_MODEL_DIR / "calendar_features.csv"),
     (ROUTE_REFERENCE_PATH, BACKEND_MODEL_DIR / "route_reference.parquet"),
+    # live-mode add-on: must be retrained whenever model.ubj is (the backend
+    # checks and turns live mode off if the two don't match)
+    (MODELS_DIR / "live" / "model_live.ubj", BACKEND_MODEL_DIR / "model_live.ubj"),
+    (MODELS_DIR / "live" / "feature_metadata_live.json", BACKEND_MODEL_DIR / "feature_metadata_live.json"),
+    # floor on the risk once a departure delay is posted (build_posted_delay.py)
+    (ML_ROOT / "data" / "posted_delay.json", BACKEND_MODEL_DIR / "posted_delay.json"),
 ]
 
 if __name__ == "__main__":

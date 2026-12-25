@@ -6,3 +6,4 @@ pyarrow
 numpy
 requests
 pydantic
+tzdata

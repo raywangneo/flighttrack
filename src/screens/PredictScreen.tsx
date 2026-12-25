@@ -61,6 +61,7 @@ export default function PredictScreen() {
         origin: itinerary.origin,
         dest: itinerary.dest,
         scheduled_departure: toScheduledDeparture(chosenDate, itinerary.dep_time_minutes),
+        flight_number: itinerary.flight_number,
       });
       setDate(chosenDate);
       setResult(res);
