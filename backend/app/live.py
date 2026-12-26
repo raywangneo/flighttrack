@@ -79,6 +79,12 @@ def enabled() -> bool:
     return bool(_api_key())
 
 
+def _reason(error: Exception) -> str:
+    """What to log about a failed call: the status code if there was a reply."""
+    response = getattr(error, "response", None)
+    return f"HTTP {response.status_code}" if response is not None else type(error).__name__
+
+
 class _Budget:
     """Month-to-date spend comes from FlightAware's own usage report (which
     survives restarts of this server), topped up with what this process has
@@ -119,7 +125,7 @@ class _Budget:
             usage = _request("/account/usage", {"start": now.strftime("%Y-%m-01")})
             self.reported = float(usage["total_cost"])
         except (requests.RequestException, KeyError, ValueError, TypeError) as e:
-            log.warning("live: could not read AeroAPI usage (%s)", type(e).__name__)
+            log.warning("live: could not read AeroAPI usage (%s)", _reason(e))
             self.retry_at = time.time() + 60
             return False
         self.since_report, self.checked_at = 0, time.time()
@@ -147,7 +153,7 @@ def _flights(key: tuple, path: str, params: dict) -> list | None:
     try:
         result = _request(path, params).get("flights", [])
     except (requests.RequestException, ValueError) as e:
-        log.warning("live: AeroAPI lookup failed (%s)", type(e).__name__)
+        log.warning("live: AeroAPI lookup failed (%s)", _reason(e))
         return None
     if len(_cache) > 500:
         _cache.clear()
